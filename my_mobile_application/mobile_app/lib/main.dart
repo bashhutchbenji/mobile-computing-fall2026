@@ -1,48 +1,99 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_ai/firebase_ai.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
+import 'package:image_picker/image_picker.dart';
 import 'package:provider/provider.dart';
 
 // Created for you by the `flutterfire configure` command.
 import 'firebase_options.dart';
 
-//wrestler model. The app keeps a list of wrestlers, each with a name, weight class, and record.
+//wrestler model. Each wrestler is one document in Firestore at
+//users/{uid}/wrestlers/{id}. The optional photo is a small compressed
+//picture stored as text (base64).
 class Wrestler {
-  String name;
-  int weight;
-  int wins;
-  int losses;
+  final String id;
+  final String name;
+  final int weight;
+  final int wins;
+  final int losses;
+  final String? photo;
 
   Wrestler({
+    required this.id,
     required this.name,
     required this.weight,
     required this.wins,
     required this.losses,
+    this.photo,
   });
+
+  // The photo as bytes you can show with MemoryImage (null if no photo).
+  Uint8List? get photoBytes {
+    final String? p = photo;
+    if (p == null || p.isEmpty) return null;
+    try {
+      return base64Decode(p);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  factory Wrestler.fromDoc(QueryDocumentSnapshot<Map<String, dynamic>> doc) {
+    final Map<String, dynamic> data = doc.data();
+    return Wrestler(
+      id: doc.id,
+      name: data['name'] as String? ?? '',
+      weight: (data['weight'] as num?)?.toInt() ?? 0,
+      wins: (data['wins'] as num?)?.toInt() ?? 0,
+      losses: (data['losses'] as num?)?.toInt() ?? 0,
+      photo: data['photo'] as String?,
+    );
+  }
 }
 
-// A match result is a record of a match that has finished
+// Looks up a wrestler in a list by id (returns null if it is not there).
+Wrestler? _findWrestler(List<Wrestler> list, String? id) {
+  for (final Wrestler w in list) {
+    if (w.id == id) return w;
+  }
+  return null;
+}
+
+// A finished match, stored at users/{uid}/matches/{id}. It keeps the
+// names so the history still reads correctly if a wrestler is deleted.
 class MatchResult {
-  final Wrestler red;
-  final Wrestler green;
+  final String redName;
+  final String greenName;
   final int redScore;
   final int greenScore;
 
   MatchResult({
-    required this.red,
-    required this.green,
+    required this.redName,
+    required this.greenName,
     required this.redScore,
     required this.greenScore,
   });
 
-  Wrestler get winner => redScore > greenScore ? red : green;
-  Wrestler get loser => redScore > greenScore ? green : red;
+  String get winnerName => redScore > greenScore ? redName : greenName;
+  String get loserName => redScore > greenScore ? greenName : redName;
+
+  factory MatchResult.fromDoc(QueryDocumentSnapshot<Map<String, dynamic>> doc) {
+    final Map<String, dynamic> data = doc.data();
+    return MatchResult(
+      redName: data['redName'] as String? ?? '',
+      greenName: data['greenName'] as String? ?? '',
+      redScore: (data['redScore'] as num?)?.toInt() ?? 0,
+      greenScore: (data['greenScore'] as num?)?.toInt() ?? 0,
+    );
+  }
 }
 
 // One forum post. Each post is a document in the top-level Firestore
@@ -111,7 +162,9 @@ class TriviaQuestion {
 // The trivia screen shows one of four things depending on this status.
 enum TriviaStatus { loading, error, empty, data }
 
-// The main model for the application, handling authentication, user data, and providing access to the Firestore database.
+// Provider model. It handles login, gives screens their Firestore streams
+// (roster, match history, forum), runs the camera and the AI Ask the Coach feature, and holds the
+// scoreboard, clocks, and trivia questions. All screens read from this model.
 class WrestlingModel extends ChangeNotifier {
   final FirebaseAuth _auth = FirebaseAuth.instance;
   final FirebaseFirestore _db = FirebaseFirestore.instance;
@@ -123,7 +176,7 @@ class WrestlingModel extends ChangeNotifier {
     _authSub = _auth.authStateChanges().listen(_onAuthChanged);
   }
 
-  // The current user's UID and email.
+  // ---------- Accounts ----------
   String? _uid;
   String? _email;
 
@@ -193,11 +246,28 @@ class WrestlingModel extends ChangeNotifier {
     _uid = user?.uid;
     _email = user?.email;
 
+    // Forget anything picked by the previous user.
+    _redId = null;
+    _greenId = null;
+    _selectedWrestlerId = null;
+    _askLoading = false;
+    _askQuestion = '';
+    _askAnswer = null;
+    _askError = null;
+    _timer?.cancel();
+    _running = false;
+    _periodIndex = 0;
+    _secondsLeft = periodLengths[0];
+    _redScore = 0;
+    _greenScore = 0;
+
+    // The roster and history streams follow whoever is logged in.
+    _ensureUserStreams();
+
     if (user == null) {
       _forumStream = Stream<List<ForumPost>>.empty();
     } else {
-      // Newest posts first. snapshots() sends a new list whenever anyone
-      // adds or deletes a post.
+      // Shared forum, newest first.
       _forumStream = _db
           .collection('forum')
           .orderBy('createdAt', descending: true)
@@ -208,15 +278,16 @@ class WrestlingModel extends ChangeNotifier {
     notifyListeners();
   }
 
-  // Cloud data: forum posts.
+  // ---------- Cloud data: forum ----------
   // Created once per login (not on every rebuild).
   Stream<List<ForumPost>> _forumStream = Stream<List<ForumPost>>.empty();
   Stream<List<ForumPost>> get forumStream => _forumStream;
 
   String? get uid => _uid;
 
-  // Executes a cloud write operation without waiting for it to complete.
-  // Errors are printed to the console.
+  // Cloud writes finish when the server answers, which can take a while
+  // with a bad connection. The screen already updates from the local copy,
+  // so we do not wait here. Errors are printed to the console.
   void _fireAndForget(Future<dynamic> write) {
     write.then<void>(
       (_) {},
@@ -246,71 +317,249 @@ class WrestlingModel extends ChangeNotifier {
     _fireAndForget(_db.collection('forum').doc(id).delete());
   }
 
-  // The list of wrestlers in the roster.
-  final List<Wrestler> _roster = [
-    Wrestler(name: 'Sebastian Hutchinson', weight: 197, wins: 0, losses: 0),
-    Wrestler(name: 'Justice McGee', weight: 184, wins: 0, losses: 0),
-    Wrestler(name: 'Aaron Garcia', weight: 285, wins: 0, losses: 0),
-  ];
+  // ---------- Cloud data: roster and match history ----------
+  // Created once per login so the StreamBuilders do not re-subscribe.
+  Stream<List<Wrestler>> _rosterStream = Stream<List<Wrestler>>.empty();
+  Stream<List<MatchResult>> _historyStream = Stream<List<MatchResult>>.empty();
+  String? _streamsUid; // whose data the two streams above are showing
 
-  // The list of past match results.
-  final List<MatchResult> _history = [];
-  Wrestler? _selectedWrestler;
+  // Makes sure the roster and history streams belong to whoever is logged
+  // in right now. It asks Firebase directly instead of waiting for the
+  // login event, so the streams can never be left empty by mistake.
+  void _ensureUserStreams() {
+    final String? uid = _auth.currentUser?.uid;
+    if (uid == _streamsUid) return; // already showing this user's data
+    _streamsUid = uid;
 
-  // The currently selected wrestler.
-  UnmodifiableListView<Wrestler> get roster => UnmodifiableListView(_roster);
-  UnmodifiableListView<MatchResult> get history =>
-      UnmodifiableListView(_history);
-  Wrestler? get selectedWrestler => _selectedWrestler;
+    if (uid == null) {
+      _rosterStream = Stream<List<Wrestler>>.empty();
+      _historyStream = Stream<List<MatchResult>>.empty();
+      return;
+    }
 
-  // Returns the roster sorted by the number of wins in descending order.
-  List<Wrestler> get rosterByWins {
-    final List<Wrestler> copy = List<Wrestler>.from(_roster);
-    copy.sort((a, b) => b.wins.compareTo(a.wins));
-    return copy;
+    final DocumentReference<Map<String, dynamic>> userDoc = _db
+        .collection('users')
+        .doc(uid);
+
+    // Stream.multi gives every screen that listens its own fresh Firestore
+    // listener. A plain shared stream only sends data to the first listener,
+    // so a screen opened later would wait forever.
+    _rosterStream = Stream<List<Wrestler>>.multi((controller) {
+      final StreamSubscription<List<Wrestler>> sub = userDoc
+          .collection('wrestlers')
+          .orderBy('weight')
+          .snapshots()
+          .map((snap) => snap.docs.map(Wrestler.fromDoc).toList())
+          .listen(
+            controller.add,
+            onError: controller.addError,
+            onDone: controller.close,
+          );
+      controller.onCancel = sub.cancel;
+    });
+
+    _historyStream = Stream<List<MatchResult>>.multi((controller) {
+      final StreamSubscription<List<MatchResult>> sub = userDoc
+          .collection('matches')
+          .orderBy('createdAt', descending: true)
+          .snapshots()
+          .map((snap) => snap.docs.map(MatchResult.fromDoc).toList())
+          .listen(
+            controller.add,
+            onError: controller.addError,
+            onDone: controller.close,
+          );
+      controller.onCancel = sub.cancel;
+    });
   }
 
-  // Adds a new wrestler to the roster.
+  Stream<List<Wrestler>> get rosterStream {
+    _ensureUserStreams();
+    return _rosterStream;
+  }
+
+  Stream<List<MatchResult>> get historyStream {
+    _ensureUserStreams();
+    return _historyStream;
+  }
+
+  CollectionReference<Map<String, dynamic>>? get _wrestlersRef {
+    final String? uid = _auth.currentUser?.uid;
+    if (uid == null) return null;
+    return _db.collection('users').doc(uid).collection('wrestlers');
+  }
+
+  CollectionReference<Map<String, dynamic>>? get _matchesRef {
+    final String? uid = _auth.currentUser?.uid;
+    if (uid == null) return null;
+    return _db.collection('users').doc(uid).collection('matches');
+  }
+
+  // The id of the wrestler shown on the detail screen.
+  String? _selectedWrestlerId;
+  String? get selectedWrestlerId => _selectedWrestlerId;
+
+  // Adds a new wrestler to this user's roster in the cloud.
   void addWrestler(String name, int weight) {
-    _roster.add(Wrestler(name: name, weight: weight, wins: 0, losses: 0));
+    final CollectionReference<Map<String, dynamic>>? ref = _wrestlersRef;
+    if (ref == null) return;
+    _fireAndForget(
+      ref.add({
+        'name': name,
+        'weight': weight,
+        'wins': 0,
+        'losses': 0,
+        'createdAt': Timestamp.now(),
+      }),
+    );
+  }
+
+  // Removes a wrestler from the roster in the cloud.
+  void deleteWrestler(String id) {
+    final CollectionReference<Map<String, dynamic>>? ref = _wrestlersRef;
+    if (ref == null) return;
+    if (_redId == id) _redId = null;
+    if (_greenId == id) _greenId = null;
+    _fireAndForget(ref.doc(id).delete());
     notifyListeners();
   }
 
-  // Selects a wrestler as the currently active wrestler.
-  void selectWrestler(Wrestler wrestler) {
-    _selectedWrestler = wrestler;
+  // Selects a wrestler for the detail screen.
+  void selectWrestler(String id) {
+    _selectedWrestlerId = id;
     notifyListeners();
   }
 
-  // The duration of a match in seconds.
-  static const int matchSeconds = 420;
+  // ---------- Device feature: camera ----------
+  // Opens the camera, shrinks the picture, and saves it on the wrestler's
+  // document. Returns an error message, or null if it worked or was cancelled.
+  Future<String?> takePhoto(String wrestlerId) async {
+    final CollectionReference<Map<String, dynamic>>? ref = _wrestlersRef;
+    if (ref == null) return 'You are not logged in.';
+    try {
+      final XFile? shot = await ImagePicker().pickImage(
+        source: ImageSource.camera,
+        maxWidth: 256,
+        maxHeight: 256,
+        imageQuality: 60,
+      );
+      if (shot == null) return null; // the user closed the camera
+      final Uint8List bytes = await shot.readAsBytes();
+      _fireAndForget(
+        ref.doc(wrestlerId).update({'photo': base64Encode(bytes)}),
+      );
+      return null;
+    } catch (_) {
+      return 'Could not use the camera. Check the camera permission.';
+    }
+  }
 
-  // The wrestlers on each side of the match, along with their scores and the remaining time.
-  Wrestler? _redWrestler;
-  Wrestler? _greenWrestler;
+  // ---------- AI model name ----------
+  // There is no API key in the app. Firebase AI Logic holds it on Google's
+  // side and only lets our Firebase project call it.
+  // If the console says the model is not found, change this name.
+  static const String coachModelName = 'gemini-3.5-flash-lite';
+
+  // ---------- AI feature: wrestling questions (Gemini + Google Search) ----------
+  // The "Ask the Coach" page sends a typed question to Gemini. Google Search
+  // is turned on as a tool so it can look up current rankings and records
+  // instead of guessing from old training data. Still no API key in the app.
+  static const bool useSearch = false;
+  bool _askLoading = false;
+  String _askQuestion = '';
+  String? _askAnswer;
+  String? _askError;
+
+  bool get askLoading => _askLoading;
+  String get askQuestion => _askQuestion;
+  String? get askAnswer => _askAnswer;
+  String? get askError => _askError;
+
+  Future<void> askWrestlingQuestion(String question) async {
+    final String q = question.trim();
+    if (q.isEmpty || _askLoading) return;
+    _askLoading = true;
+    _askQuestion = q;
+    _askAnswer = null;
+    _askError = null;
+    notifyListeners();
+
+    try {
+      final String lookupRule = useSearch
+          ? 'Use Google Search for anything current, like rankings, records, '
+                'and results, and say which source and date the information is '
+                'from. '
+          : 'You cannot look things up, so for current rankings, records, and '
+                'results say your information may be out of date and suggest '
+                'checking a current source such as NCAA.com or FloWrestling. ';
+
+      final String prompt =
+          'You are a helpful wrestling assistant for a wrestling team app. '
+          'Answer the question below about wrestling (college, high school, '
+          'freestyle, and Olympic wrestling). If the question is not about '
+          'wrestling, politely say you can only answer wrestling questions. '
+          '$lookupRule'
+          'If you are not sure, say so instead of guessing. '
+          'Keep the answer under 120 words. Plain text only, no markdown.\n\n'
+          'Question: $q';
+
+      final GenerativeModel ai = FirebaseAI.googleAI().generativeModel(
+        model: coachModelName,
+        tools: useSearch ? [Tool.googleSearch()] : null,
+      );
+      final GenerateContentResponse response = await ai
+          .generateContent([Content.text(prompt)])
+          .timeout(const Duration(seconds: 60));
+
+      final String? text = response.text?.trim();
+      if (text == null || text.isEmpty) {
+        _askError = 'The coach had no answer. Try again.';
+      } else {
+        _askAnswer = text;
+      }
+    } on TimeoutException {
+      _askError =
+          'The coach took too long. Check your connection and try again.';
+    } catch (e) {
+      debugPrint('Ask the coach error: $e');
+      _askError = 'The AI coach is not available right now.\n\nDetails: $e';
+    }
+
+    _askLoading = false;
+    notifyListeners();
+  }
+
+  // The match has 3 periods: 3 minutes, then 2 minutes, then 2 minutes.
+  static const List<int> periodLengths = [180, 120, 120];
+
+  // The wrestlers on each side of the match (by id), their scores, the
+  // current period, and the time left in it.
+  String? _redId;
+  String? _greenId;
   int _redScore = 0;
   int _greenScore = 0;
-  int _secondsLeft = matchSeconds;
+  int _periodIndex = 0; // 0 = period 1
+  int _secondsLeft = periodLengths[0];
   bool _running = false;
   Timer? _timer;
 
-  // Getters for the wrestlers, scores, remaining time, and running status.
-  Wrestler? get redWrestler => _redWrestler;
-  Wrestler? get greenWrestler => _greenWrestler;
+  String? get redId => _redId;
+  String? get greenId => _greenId;
   int get redScore => _redScore;
   int get greenScore => _greenScore;
   int get secondsLeft => _secondsLeft;
   bool get running => _running;
+  int get period => _periodIndex + 1; // shown to the user as 1, 2, or 3
+  int get totalPeriods => periodLengths.length;
+  bool get isLastPeriod => _periodIndex == periodLengths.length - 1;
 
-  // Selects the wrestler on the red side of the match.
-  void selectRed(Wrestler? wrestler) {
-    _redWrestler = wrestler;
+  void selectRed(String? id) {
+    _redId = id;
     notifyListeners();
   }
 
-  // Selects the wrestler on the green side of the match.
-  void selectGreen(Wrestler? wrestler) {
-    _greenWrestler = wrestler;
+  void selectGreen(String? id) {
+    _greenId = id;
     notifyListeners();
   }
 
@@ -327,6 +576,8 @@ class WrestlingModel extends ChangeNotifier {
   }
 
   // Toggles the match clock between running and paused.
+  // When the time in a period reaches 0 the clock stops; the user taps
+  // "Next Period" to start the next one.
   void toggleClock() {
     if (_running) {
       _timer?.cancel();
@@ -348,43 +599,67 @@ class WrestlingModel extends ChangeNotifier {
     notifyListeners();
   }
 
-  // Resets the match, clearing scores and stopping the clock.
+  // Moves to the next period: stops the clock and loads that period's time.
+  void nextPeriod() {
+    if (isLastPeriod) return;
+    _timer?.cancel();
+    _running = false;
+    _periodIndex += 1;
+    _secondsLeft = periodLengths[_periodIndex];
+    notifyListeners();
+  }
+
+  // Resets the match: back to period 1, scores cleared, clock stopped.
   void resetMatch() {
     _timer?.cancel();
     _running = false;
-    _secondsLeft = matchSeconds;
+    _periodIndex = 0;
+    _secondsLeft = periodLengths[0];
     _redScore = 0;
     _greenScore = 0;
     notifyListeners();
   }
 
-  // Finishes the match, updates the wrestlers' records, and returns an error message if the match cannot be finished.
-  String? finishMatch() {
-    final Wrestler? red = _redWrestler;
-    final Wrestler? green = _greenWrestler;
+  // Finishes the match and saves it to the cloud: one new match document,
+  // +1 win for the winner, +1 loss for the loser, sent together as a batch.
+  // Returns an error message if the match cannot be finished.
+  String? finishMatch(List<Wrestler> roster) {
+    final Wrestler? red = _findWrestler(roster, _redId);
+    final Wrestler? green = _findWrestler(roster, _greenId);
 
     if (red == null || green == null) {
       return 'Pick a wrestler for both sides first.';
     }
-    if (red == green) {
+    if (red.id == green.id) {
       return 'Pick two different wrestlers.';
     }
     if (_redScore == _greenScore) {
       return 'The match cannot end tied.';
     }
 
-    final MatchResult result = MatchResult(
-      red: red,
-      green: green,
-      redScore: _redScore,
-      greenScore: _greenScore,
-    );
-    result.winner.wins += 1;
-    result.loser.losses += 1;
-    _history.add(result);
+    final CollectionReference<Map<String, dynamic>>? wrestlers = _wrestlersRef;
+    final CollectionReference<Map<String, dynamic>>? matches = _matchesRef;
+    if (wrestlers == null || matches == null) {
+      return 'You are not logged in.';
+    }
 
-    _redWrestler = null;
-    _greenWrestler = null;
+    final Wrestler winner = _redScore > _greenScore ? red : green;
+    final Wrestler loser = _redScore > _greenScore ? green : red;
+
+    final WriteBatch batch = _db.batch();
+    batch.set(matches.doc(), {
+      'redName': red.name,
+      'greenName': green.name,
+      'redScore': _redScore,
+      'greenScore': _greenScore,
+      'createdAt': Timestamp.now(),
+    });
+    batch.update(wrestlers.doc(winner.id), {'wins': FieldValue.increment(1)});
+    batch.update(wrestlers.doc(loser.id), {'losses': FieldValue.increment(1)});
+    _fireAndForget(batch.commit());
+
+    _redId = null;
+    _greenId = null;
     resetMatch();
     return null;
   }
@@ -582,7 +857,9 @@ class AuthGate extends StatelessWidget {
       stream: FirebaseAuth.instance.authStateChanges(),
       builder: (context, snapshot) {
         if (snapshot.connectionState == ConnectionState.waiting) {
-          return const Scaffold(body: Center(child: CircularProgressIndicator()));
+          return const Scaffold(
+            body: Center(child: CircularProgressIndicator()),
+          );
         }
         if (snapshot.hasData) {
           return const HomePage();
@@ -594,6 +871,8 @@ class AuthGate extends StatelessWidget {
 }
 
 // The login / sign-up page.
+// This is a StatefulWidget only for the form itself (text boxes, the
+// loading spinner, and the error message). Logging in goes through the model.
 class LoginPage extends StatefulWidget {
   const LoginPage({super.key});
 
@@ -728,14 +1007,14 @@ class _LoginPageState extends State<LoginPage> {
 }
 
 // The home page of the application.
-// It displays the welcome message, news cards, and navigation tiles.
+// It displays the welcome message and four big navigation buttons:
+// the two on the left are green and the two on the right are red.
 class HomePage extends StatelessWidget {
   const HomePage({super.key});
 
   @override
   Widget build(BuildContext context) {
     final WrestlingModel model = context.watch<WrestlingModel>();
-    final double screenWidth = MediaQuery.of(context).size.width;
 
     return Scaffold(
       appBar: AppBar(
@@ -753,7 +1032,7 @@ class HomePage extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Container(
-            padding: const EdgeInsets.all(20),
+            padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
             child: const Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -765,75 +1044,83 @@ class HomePage extends StatelessWidget {
               ],
             ),
           ),
-          SizedBox(
-            height: 140,
-            child: ListView(
-              scrollDirection: Axis.horizontal,
-              children: [
-                _newsCard('News 1', screenWidth),
-                _newsCard('News 2', screenWidth),
-                _newsCard('News 3', screenWidth),
-                _newsCard('News 4', screenWidth),
-                _newsCard('News 5', screenWidth),
-              ],
-            ),
-          ),
+          // The four big buttons fill the rest of the screen (2 rows of 2).
           Expanded(
-            child: ListView(
-              children: [
-                _navTile(
-                  Icons.timer,
-                  'Score Board / Clock\n'
-                  '${model.history.length} matches recorded',
-                  () {
-                    Navigator.push(
-                      context,
-                      MaterialPageRoute(
-                        builder: (context) => const ScoreboardPage(),
-                      ),
-                    );
-                  },
-                ),
-                _navTile(
-                  Icons.groups,
-                  'Team Roster\n'
-                  '${model.roster.length} wrestlers',
-                  () {
-                    Navigator.push(
-                      context,
-                      MaterialPageRoute(
-                        builder: (context) => const RosterPage(),
-                      ),
-                    );
-                  },
-                ),
-                _navTile(
-                  Icons.accessibility_new,
-                  'Stance in Motion\n'
-                  'Drill timer, up to 10 minutes',
-                  () {
-                    Navigator.push(
-                      context,
-                      MaterialPageRoute(
-                        builder: (context) => const StanceInMotionPage(),
-                      ),
-                    );
-                  },
-                ),
-                _navTile(
-                  Icons.bar_chart,
-                  'Stats\n'
-                  'Records and match history',
-                  () {
-                    Navigator.push(
-                      context,
-                      MaterialPageRoute(
-                        builder: (context) => const StatsPage(),
-                      ),
-                    );
-                  },
-                ),
-              ],
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
+              // The counts in the buttons come from the cloud, so they update live.
+              child: StreamBuilder<List<Wrestler>>(
+                stream: model.rosterStream,
+                builder: (context, rosterSnap) {
+                  return StreamBuilder<List<MatchResult>>(
+                    stream: model.historyStream,
+                    builder: (context, historySnap) {
+                      final int wrestlerCount = rosterSnap.data?.length ?? 0;
+                      final int matchCount = historySnap.data?.length ?? 0;
+
+                      return Column(
+                        children: [
+                          Expanded(
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: _bigTile(
+                                    Icons.timer,
+                                    'Scoreboard',
+                                    '$matchCount matches',
+                                    Colors.green.shade700,
+                                    () =>
+                                        _open(context, const ScoreboardPage()),
+                                  ),
+                                ),
+                                const SizedBox(width: 12),
+                                Expanded(
+                                  child: _bigTile(
+                                    Icons.groups,
+                                    'Team Roster',
+                                    '$wrestlerCount wrestlers',
+                                    Colors.red.shade700,
+                                    () => _open(context, const RosterPage()),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                          Expanded(
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: _bigTile(
+                                    Icons.accessibility_new,
+                                    'Stance in Motion',
+                                    'Drill timer',
+                                    Colors.green.shade700,
+                                    () => _open(
+                                      context,
+                                      const StanceInMotionPage(),
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 12),
+                                Expanded(
+                                  child: _bigTile(
+                                    Icons.bar_chart,
+                                    'Stats',
+                                    'Records and history',
+                                    Colors.red.shade700,
+                                    () => _open(context, const StatsPage()),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      );
+                    },
+                  );
+                },
+              ),
             ),
           ),
         ],
@@ -843,20 +1130,52 @@ class HomePage extends StatelessWidget {
   }
 }
 
-// This widget represents a news card in the home page.
-Widget _newsCard(String label, double screenWidth) {
-  return Container(
-    width: screenWidth * 0.3,
-    margin: const EdgeInsets.symmetric(horizontal: 8),
-    color: Colors.grey.shade300,
-    padding: const EdgeInsets.all(8),
-    alignment: Alignment.bottomLeft,
-    child: Text(label, style: const TextStyle(fontWeight: FontWeight.w600)),
+// A big rectangle button for the home page.
+Widget _bigTile(
+  IconData icon,
+  String title,
+  String subtitle,
+  Color color,
+  VoidCallback onTap,
+) {
+  return Material(
+    color: color,
+    borderRadius: BorderRadius.circular(16),
+    child: InkWell(
+      borderRadius: BorderRadius.circular(16),
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        // FittedBox shrinks the content a little on small screens
+        // instead of overflowing.
+        child: Center(
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(icon, size: 56, color: Colors.white),
+                const SizedBox(height: 12),
+                Text(
+                  title,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 20,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  subtitle,
+                  style: const TextStyle(color: Colors.white70, fontSize: 14),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    ),
   );
-}
-
-Widget _navTile(IconData icon, String label, VoidCallback onTap) {
-  return ListTile(leading: Icon(icon), title: Text(label), onTap: onTap);
 }
 
 // This widget represents a bottom navigation icon in the home page.
@@ -886,7 +1205,9 @@ void _open(BuildContext context, Widget page) {
   Navigator.push(context, MaterialPageRoute(builder: (context) => page));
 }
 
-// Logs out the user. First closes all pages back to the first one, then signs out.
+// Logs out. First close every page back to the first one, otherwise a page
+// like Account would stay on screen on top of the login screen. Then sign
+// out, and the auth gate shows the login page.
 Future<void> _logout(BuildContext context) async {
   final NavigatorState navigator = Navigator.of(context);
   final WrestlingModel model = context.read<WrestlingModel>();
@@ -916,17 +1237,12 @@ Widget _buildBottomBar(BuildContext context) {
           },
         ),
         _bottomIcon(
-          Icons.event,
-          'Events',
+          Icons.psychology,
+          'AI Coach',
           Colors.green,
-          onTap: () => _open(context, const EventsPage()),
+          onTap: () => _open(context, const AskCoachPage()),
         ),
-        _bottomIcon(
-          Icons.local_fire_department,
-          'Streak',
-          Colors.white,
-          onTap: () => _open(context, const StreakPage()),
-        ),
+
         _bottomIcon(
           Icons.forum,
           'Forum',
@@ -945,7 +1261,7 @@ Widget _buildBottomBar(BuildContext context) {
 }
 
 // The scoreboard page of the application.
-// It allows users to select wrestlers, update scores, and finish matches.
+// It allows users to select wrestlers, run the 3-period clock, update scores, and finish matches.
 class ScoreboardPage extends StatelessWidget {
   const ScoreboardPage({super.key});
 
@@ -955,30 +1271,33 @@ class ScoreboardPage extends StatelessWidget {
     return '$minutes:${seconds.toString().padLeft(2, '0')}';
   }
 
-  void _finishMatch(BuildContext context) {
-    final String? problem = context.read<WrestlingModel>().finishMatch();
+  void _finishMatch(BuildContext context, List<Wrestler> roster) {
+    final String? problem = context.read<WrestlingModel>().finishMatch(roster);
     if (problem != null) {
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text(problem)));
     } else {
-      Navigator.pop(context); // nothing is returned; Home reads the model
+      Navigator.pop(context);
     }
   }
 
   Widget _wrestlerPicker(
     String label,
     List<Wrestler> roster,
-    Wrestler? selected,
-    ValueChanged<Wrestler?> onChanged,
+    String? selectedId,
+    ValueChanged<String?> onChanged,
   ) {
-    return DropdownButton<Wrestler>(
-      value: selected,
+    // Only use the saved pick if that wrestler is still in the roster.
+    final bool exists = roster.any((w) => w.id == selectedId);
+
+    return DropdownButton<String>(
+      value: exists ? selectedId : null,
       isExpanded: true,
       hint: Text('$label wrestler'),
       items: roster
           .map(
-            (w) => DropdownMenuItem<Wrestler>(
-              value: w,
+            (w) => DropdownMenuItem<String>(
+              value: w.id,
               child: Text('${w.name} (${w.weight})'),
             ),
           )
@@ -1024,103 +1343,142 @@ class ScoreboardPage extends StatelessWidget {
   }
 
   // Builds the main layout of the scoreboard page.
-  // It includes the wrestler pickers, the clock, and the score panels.
+  // It includes the wrestler pickers, the period and clock, and the score panels.
   @override
   Widget build(BuildContext context) {
     final WrestlingModel model = context.watch<WrestlingModel>();
 
+    // Tells the user which period they are in (or that the match is over).
+    final bool matchOver = model.isLastPeriod && model.secondsLeft == 0;
+    final String periodText = matchOver
+        ? 'Time! Match over'
+        : 'Period ${model.period} of ${model.totalPeriods}';
+
     return Scaffold(
       appBar: AppBar(title: const Text('Score Board / Clock')),
-      body: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          children: [
-            Row(
+      body: StreamBuilder<List<Wrestler>>(
+        stream: model.rosterStream,
+        builder: (context, snapshot) {
+          final List<Wrestler> roster = snapshot.data ?? const <Wrestler>[];
+          final Wrestler? red = _findWrestler(roster, model.redId);
+          final Wrestler? green = _findWrestler(roster, model.greenId);
+
+          return Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
               children: [
-                Expanded(
-                  child: _wrestlerPicker(
-                    'Red',
-                    model.roster,
-                    model.redWrestler,
-                    (w) => context.read<WrestlingModel>().selectRed(w),
+                Row(
+                  children: [
+                    Expanded(
+                      child: _wrestlerPicker(
+                        'Red',
+                        roster,
+                        model.redId,
+                        (id) => context.read<WrestlingModel>().selectRed(id),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: _wrestlerPicker(
+                        'Green',
+                        roster,
+                        model.greenId,
+                        (id) => context.read<WrestlingModel>().selectGreen(id),
+                      ),
+                    ),
+                  ],
+                ),
+                if (snapshot.hasData && roster.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.only(top: 4),
+                    child: Text('Add wrestlers on the Team Roster page first.'),
+                  ),
+                const SizedBox(height: 12),
+                Text(
+                  periodText,
+                  style: const TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w600,
                   ),
                 ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: _wrestlerPicker(
-                    'Green',
-                    model.roster,
-                    model.greenWrestler,
-                    (w) => context.read<WrestlingModel>().selectGreen(w),
+                Text(
+                  _formatTime(model.secondsLeft),
+                  style: const TextStyle(
+                    fontSize: 64,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                Wrap(
+                  alignment: WrapAlignment.center,
+                  spacing: 12,
+                  runSpacing: 8,
+                  children: [
+                    ElevatedButton(
+                      onPressed: () =>
+                          context.read<WrestlingModel>().toggleClock(),
+                      child: Text(model.running ? 'Pause' : 'Start'),
+                    ),
+                    OutlinedButton(
+                      // Disabled during the last period (there is no next one).
+                      onPressed: model.isLastPeriod
+                          ? null
+                          : () => context.read<WrestlingModel>().nextPeriod(),
+                      child: const Text('Next Period'),
+                    ),
+                    OutlinedButton(
+                      onPressed: () =>
+                          context.read<WrestlingModel>().resetMatch(),
+                      child: const Text('Reset'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(
+                      child: _scorePanel(
+                        red?.name ?? 'Red',
+                        Colors.red,
+                        model.redScore,
+                        () => context.read<WrestlingModel>().addRedPoints(1),
+                        () => context.read<WrestlingModel>().addRedPoints(2),
+                        () => context.read<WrestlingModel>().addRedPoints(3),
+                        () => context.read<WrestlingModel>().addRedPoints(4),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: _scorePanel(
+                        green?.name ?? 'Green',
+                        Colors.green,
+                        model.greenScore,
+                        () => context.read<WrestlingModel>().addGreenPoints(1),
+                        () => context.read<WrestlingModel>().addGreenPoints(2),
+                        () => context.read<WrestlingModel>().addGreenPoints(3),
+                        () => context.read<WrestlingModel>().addGreenPoints(4),
+                      ),
+                    ),
+                  ],
+                ),
+                const Spacer(),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton(
+                    onPressed: () => _finishMatch(context, roster),
+                    child: const Text('Finish Match & Save Result'),
                   ),
                 ),
               ],
             ),
-            const SizedBox(height: 12),
-            Text(
-              _formatTime(model.secondsLeft),
-              style: const TextStyle(fontSize: 64, fontWeight: FontWeight.bold),
-            ),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                ElevatedButton(
-                  onPressed: () => context.read<WrestlingModel>().toggleClock(),
-                  child: Text(model.running ? 'Pause' : 'Start'),
-                ),
-                const SizedBox(width: 12),
-                OutlinedButton(
-                  onPressed: () => context.read<WrestlingModel>().resetMatch(),
-                  child: const Text('Reset'),
-                ),
-              ],
-            ),
-            const SizedBox(height: 16),
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Expanded(
-                  child: _scorePanel(
-                    model.redWrestler?.name ?? 'Red',
-                    Colors.red,
-                    model.redScore,
-                    () => context.read<WrestlingModel>().addRedPoints(1),
-                    () => context.read<WrestlingModel>().addRedPoints(2),
-                    () => context.read<WrestlingModel>().addRedPoints(3),
-                    () => context.read<WrestlingModel>().addRedPoints(4),
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: _scorePanel(
-                    model.greenWrestler?.name ?? 'Green',
-                    Colors.green,
-                    model.greenScore,
-                    () => context.read<WrestlingModel>().addGreenPoints(1),
-                    () => context.read<WrestlingModel>().addGreenPoints(2),
-                    () => context.read<WrestlingModel>().addGreenPoints(3),
-                    () => context.read<WrestlingModel>().addGreenPoints(4),
-                  ),
-                ),
-              ],
-            ),
-            const Spacer(),
-            SizedBox(
-              width: double.infinity,
-              child: FilledButton(
-                onPressed: () => _finishMatch(context),
-                child: const Text('Finish Match & Save Result'),
-              ),
-            ),
-          ],
-        ),
+          );
+        },
       ),
     );
   }
 }
 
-// The roster page of the application.
-// It displays the list of wrestlers from the model and allows users to view details or add new wrestlers.
+// The roster page. It shows this user's cloud roster (live).
 class RosterPage extends StatelessWidget {
   const RosterPage({super.key});
 
@@ -1130,22 +1488,52 @@ class RosterPage extends StatelessWidget {
 
     return Scaffold(
       appBar: AppBar(title: const Text('Team Roster')),
-      body: ListView.builder(
-        itemCount: model.roster.length,
-        itemBuilder: (context, index) {
-          final Wrestler w = model.roster[index];
-          return ListTile(
-            leading: CircleAvatar(child: Text('${w.weight}')),
-            title: Text(w.name),
-            subtitle: Text('Record: ${w.wins}-${w.losses}'),
-            trailing: const Icon(Icons.chevron_right),
-            onTap: () {
-              context.read<WrestlingModel>().selectWrestler(w);
-              Navigator.push(
-                context,
-                MaterialPageRoute(
-                  builder: (context) => const WrestlerDetailPage(),
+      body: StreamBuilder<List<Wrestler>>(
+        stream: model.rosterStream,
+        builder: (context, snapshot) {
+          if (snapshot.hasError) {
+            return Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Text("Couldn't load the roster.\n${snapshot.error}"),
+              ),
+            );
+          }
+          if (!snapshot.hasData) {
+            return const Center(child: CircularProgressIndicator());
+          }
+
+          final List<Wrestler> roster = snapshot.data!;
+          if (roster.isEmpty) {
+            return const Center(
+              child: Text('No wrestlers yet. Tap + to add one.'),
+            );
+          }
+
+          return ListView.builder(
+            itemCount: roster.length,
+            itemBuilder: (context, index) {
+              final Wrestler w = roster[index];
+              final Uint8List? photo = w.photoBytes;
+              return ListTile(
+                leading: CircleAvatar(
+                  backgroundImage: photo == null ? null : MemoryImage(photo),
+                  child: photo == null ? Text('${w.weight}') : null,
                 ),
+                title: Text(w.name),
+                subtitle: Text(
+                  '${w.weight} lbs · Record: ${w.wins}-${w.losses}',
+                ),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () {
+                  context.read<WrestlingModel>().selectWrestler(w.id);
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (context) => const WrestlerDetailPage(),
+                    ),
+                  );
+                },
               );
             },
           );
@@ -1200,9 +1588,8 @@ class _AddWrestlerPageState extends State<AddWrestlerPage> {
   void _save() {
     final String name = nameController.text.trim();
     if (name.isEmpty) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Please enter a name.')));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('Please enter a name.')));
       return;
     }
     context.read<WrestlingModel>().addWrestler(name, selectedWeight);
@@ -1255,48 +1642,125 @@ class _AddWrestlerPageState extends State<AddWrestlerPage> {
   }
 }
 
-// The wrestler detail page of the application.
-// It displays the selected wrestler's name, weight class, and statistics (wins and losses).
+// The wrestler detail page: photo (camera), record, and delete.
 class WrestlerDetailPage extends StatelessWidget {
   const WrestlerDetailPage({super.key});
 
+  Future<void> _takePhoto(BuildContext context, Wrestler wrestler) async {
+    final String? problem = await context.read<WrestlingModel>().takePhoto(
+      wrestler.id,
+    );
+    if (problem != null && context.mounted) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(problem)));
+    }
+  }
+
+  Future<void> _confirmDelete(BuildContext context, Wrestler wrestler) async {
+    final bool? yes = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Delete wrestler?'),
+        content: Text('${wrestler.name} will be removed from your roster.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+
+    if (yes == true && context.mounted) {
+      context.read<WrestlingModel>().deleteWrestler(wrestler.id);
+      Navigator.pop(context);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    final Wrestler? wrestler = context.watch<WrestlingModel>().selectedWrestler;
+    final WrestlingModel model = context.watch<WrestlingModel>();
 
-    if (wrestler == null) {
-      return Scaffold(
-        appBar: AppBar(title: const Text('Wrestler')),
-        body: const Center(child: Text('No wrestler selected')),
-      );
-    }
+    return StreamBuilder<List<Wrestler>>(
+      stream: model.rosterStream,
+      builder: (context, snapshot) {
+        final Wrestler? wrestler = _findWrestler(
+          snapshot.data ?? const <Wrestler>[],
+          model.selectedWrestlerId,
+        );
 
-    return Scaffold(
-      appBar: AppBar(title: Text(wrestler.name)),
-      body: Padding(
-        padding: const EdgeInsets.all(20),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              wrestler.name,
-              style: const TextStyle(fontSize: 28, fontWeight: FontWeight.bold),
+        if (wrestler == null) {
+          return Scaffold(
+            appBar: AppBar(title: const Text('Wrestler')),
+            body: Center(
+              child: snapshot.hasData
+                  ? const Text('Wrestler not found')
+                  : const CircularProgressIndicator(),
             ),
-            const SizedBox(height: 8),
-            Text('Weight class: ${wrestler.weight} lbs'),
-            const SizedBox(height: 24),
-            Row(
-              children: [
-                Expanded(child: _statBox('Wins', wrestler.wins, Colors.green)),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: _statBox('Losses', wrestler.losses, Colors.red),
+          );
+        }
+
+        final Uint8List? photo = wrestler.photoBytes;
+
+        return Scaffold(
+          appBar: AppBar(title: Text(wrestler.name)),
+          body: ListView(
+            padding: const EdgeInsets.all(20),
+            children: [
+              Center(
+                child: CircleAvatar(
+                  radius: 56,
+                  backgroundImage: photo == null ? null : MemoryImage(photo),
+                  child: photo == null
+                      ? const Icon(Icons.person, size: 56)
+                      : null,
                 ),
-              ],
-            ),
-          ],
-        ),
-      ),
+              ),
+              const SizedBox(height: 8),
+              Center(
+                child: TextButton.icon(
+                  onPressed: () => _takePhoto(context, wrestler),
+                  icon: const Icon(Icons.camera_alt),
+                  label: Text(photo == null ? 'Take photo' : 'Retake photo'),
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                wrestler.name,
+                style: const TextStyle(
+                  fontSize: 28,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text('Weight class: ${wrestler.weight} lbs'),
+              const SizedBox(height: 24),
+              Row(
+                children: [
+                  Expanded(
+                    child: _statBox('Wins', wrestler.wins, Colors.green),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: _statBox('Losses', wrestler.losses, Colors.red),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 24),
+              const SizedBox(height: 24),
+              OutlinedButton.icon(
+                onPressed: () => _confirmDelete(context, wrestler),
+                icon: const Icon(Icons.delete_outline),
+                label: const Text('Delete wrestler'),
+              ),
+            ],
+          ),
+        );
+      },
     );
   }
 
@@ -1317,8 +1781,7 @@ class WrestlerDetailPage extends StatelessWidget {
   }
 }
 
-// The stats page of the application.
-// It displays team records and match history from the model.
+// The stats page. Team records and match history come from the cloud (live).
 class StatsPage extends StatelessWidget {
   const StatsPage({super.key});
 
@@ -1337,18 +1800,50 @@ class StatsPage extends StatelessWidget {
               style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
             ),
           ),
-          for (final w in model.rosterByWins)
-            ListTile(
-              title: Text(w.name),
-              subtitle: Text('${w.weight} lbs'),
-              trailing: Text(
-                '${w.wins}-${w.losses}',
-                style: const TextStyle(
-                  fontSize: 18,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-            ),
+          StreamBuilder<List<Wrestler>>(
+            stream: model.rosterStream,
+            builder: (context, snapshot) {
+              if (snapshot.hasError) {
+                return Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Text("Couldn't load records.\n${snapshot.error}"),
+                );
+              }
+              if (!snapshot.hasData) {
+                return const Padding(
+                  padding: EdgeInsets.all(16),
+                  child: Center(child: CircularProgressIndicator()),
+                );
+              }
+
+              final List<Wrestler> sorted = List<Wrestler>.from(snapshot.data!)
+                ..sort((a, b) => b.wins.compareTo(a.wins));
+
+              if (sorted.isEmpty) {
+                return const Padding(
+                  padding: EdgeInsets.all(16),
+                  child: Text('No wrestlers yet. Add some on the roster page.'),
+                );
+              }
+
+              return Column(
+                children: [
+                  for (final w in sorted)
+                    ListTile(
+                      title: Text(w.name),
+                      subtitle: Text('${w.weight} lbs'),
+                      trailing: Text(
+                        '${w.wins}-${w.losses}',
+                        style: const TextStyle(
+                          fontSize: 18,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ),
+                ],
+              );
+            },
+          ),
           const Padding(
             padding: EdgeInsets.fromLTRB(16, 24, 16, 4),
             child: Text(
@@ -1356,17 +1851,163 @@ class StatsPage extends StatelessWidget {
               style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
             ),
           ),
-          if (model.history.isEmpty)
-            const Padding(
-              padding: EdgeInsets.all(16),
-              child: Text('No matches yet. Finish a match on the scoreboard.'),
+          StreamBuilder<List<MatchResult>>(
+            stream: model.historyStream,
+            builder: (context, snapshot) {
+              if (snapshot.hasError) {
+                return Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Text("Couldn't load history.\n${snapshot.error}"),
+                );
+              }
+              if (!snapshot.hasData) {
+                return const Padding(
+                  padding: EdgeInsets.all(16),
+                  child: Center(child: CircularProgressIndicator()),
+                );
+              }
+
+              final List<MatchResult> history = snapshot.data!;
+              if (history.isEmpty) {
+                return const Padding(
+                  padding: EdgeInsets.all(16),
+                  child: Text(
+                    'No matches yet. Finish a match on the scoreboard.',
+                  ),
+                );
+              }
+
+              return Column(
+                children: [
+                  for (final m in history)
+                    ListTile(
+                      leading: const Icon(Icons.emoji_events),
+                      title: Text('${m.winnerName} defeated ${m.loserName}'),
+                      subtitle: Text(
+                        '${m.redScore} - ${m.greenScore}  (${m.redName} vs ${m.greenName})',
+                      ),
+                    ),
+                ],
+              );
+            },
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// The "Ask the Coach" page. Type a wrestling question and the AI answers it.
+// The answer lives in the model, so this page only needs a StatefulWidget
+// for the text box.
+class AskCoachPage extends StatefulWidget {
+  const AskCoachPage({super.key});
+
+  @override
+  State<AskCoachPage> createState() => _AskCoachPageState();
+}
+
+class _AskCoachPageState extends State<AskCoachPage> {
+  final TextEditingController controller = TextEditingController();
+
+  // Example questions the user can tap.
+  static const List<String> examples = [
+    'Who is ranked number 1 in NCAA Division 1 wrestling?',
+    'Who has the best career record in college wrestling?',
+    'How many points is a takedown worth?',
+  ];
+
+  @override
+  void dispose() {
+    controller.dispose();
+    super.dispose();
+  }
+
+  void _ask(String question) {
+    FocusScope.of(context).unfocus();
+    context.read<WrestlingModel>().askWrestlingQuestion(question);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final WrestlingModel model = context.watch<WrestlingModel>();
+
+    return Scaffold(
+      appBar: AppBar(title: const Text('Ask the Coach')),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          TextField(
+            controller: controller,
+            textInputAction: TextInputAction.send,
+            decoration: InputDecoration(
+              labelText: 'Ask a wrestling question',
+              border: const OutlineInputBorder(),
+              suffixIcon: IconButton(
+                icon: const Icon(Icons.send),
+                tooltip: 'Ask',
+                onPressed: model.askLoading
+                    ? null
+                    : () => _ask(controller.text),
+              ),
             ),
-          for (final m in model.history.reversed)
-            ListTile(
-              leading: const Icon(Icons.emoji_events),
-              title: Text('${m.winner.name} defeated ${m.loser.name}'),
-              subtitle: Text(
-                '${m.redScore} - ${m.greenScore}  (${m.red.name} vs ${m.green.name})',
+            onSubmitted: model.askLoading ? null : _ask,
+          ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final String example in examples)
+                ActionChip(
+                  label: Text(example),
+                  onPressed: model.askLoading
+                      ? null
+                      : () {
+                          controller.text = example;
+                          _ask(example);
+                        },
+                ),
+            ],
+          ),
+          const SizedBox(height: 20),
+          if (model.askLoading) ...[
+            const LinearProgressIndicator(),
+            const SizedBox(height: 8),
+            const Text('Looking that up...'),
+          ],
+          if (model.askError != null) ...[
+            Text(
+              model.askError!,
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
+            const SizedBox(height: 8),
+            // Try again repeats the last question.
+            OutlinedButton(
+              onPressed: () => _ask(model.askQuestion),
+              child: const Text('Try again'),
+            ),
+          ],
+          if (model.askAnswer != null)
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      model.askQuestion,
+                      style: const TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                    const SizedBox(height: 8),
+                    Text(model.askAnswer!),
+                    const SizedBox(height: 12),
+                    const Text(
+                      'AI answers can be wrong. Check the source it names.',
+                      style: TextStyle(fontSize: 12),
+                    ),
+                  ],
+                ),
               ),
             ),
         ],
@@ -1430,9 +2071,9 @@ class TriviaPage extends StatelessWidget {
               ? null
               : OutlinedButton.styleFrom(
                   disabledBackgroundColor: color.withValues(alpha: 0.2),
-                  disabledForegroundColor: Theme.of(
-                    context,
-                  ).colorScheme.onSurface,
+                  disabledForegroundColor: Theme.of(context)
+                      .colorScheme
+                      .onSurface,
                 ),
           child: Text(answer),
         ),
@@ -1627,32 +2268,6 @@ class StanceInMotionPage extends StatelessWidget {
   }
 }
 
-// The events page of the application.
-class EventsPage extends StatelessWidget {
-  const EventsPage({super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: const Text('Upcoming Events')),
-      body: const Center(child: Text('Events coming soon')),
-    );
-  }
-}
-
-// The streak tracker page of the application.
-class StreakPage extends StatelessWidget {
-  const StreakPage({super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: const Text('Streak Tracker')),
-      body: const Center(child: Text('Streak tracker coming soon')),
-    );
-  }
-}
-
 // Formats a post time like "11/12 8:09 PM".
 String _forumTime(DateTime t) {
   final int hour12 = t.hour % 12 == 0 ? 12 : t.hour % 12;
@@ -1661,8 +2276,8 @@ String _forumTime(DateTime t) {
   return '${t.month}/${t.day} $hour12:$minute $ampm';
 }
 
-// The forum page of the application.
-// Posts are stored in Firestore (collection "forum") and shared by all users.
+/// The forum page of the application.
+/// Posts are stored in Firestore (collection "forum") and shared by all users.
 class ForumPage extends StatefulWidget {
   const ForumPage({super.key});
 
@@ -1702,7 +2317,9 @@ class _ForumPageState extends State<ForumPage> {
                   return Center(
                     child: Padding(
                       padding: const EdgeInsets.all(24),
-                      child: Text("Couldn't load the forum.\n${snapshot.error}"),
+                      child: Text(
+                        "Couldn't load the forum.\n${snapshot.error}",
+                      ),
                     ),
                   );
                 }
@@ -1785,8 +2402,8 @@ class _ForumPageState extends State<ForumPage> {
   }
 }
 
-// The account settings page of the application.
-// It shows who is logged in and has the Log out button.
+/// The account settings page of the application.
+/// It shows who is logged in and has the Log out button.
 class AccountPage extends StatelessWidget {
   const AccountPage({super.key});
 
