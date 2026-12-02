@@ -12,12 +12,12 @@ import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
 import 'package:provider/provider.dart';
 
-// Created for you by the `flutterfire configure` command.
+//Created for you by the `flutterfire configure` command.
 import 'firebase_options.dart';
 
-//wrestler model. Each wrestler is one document in Firestore at
-//users/{uid}/wrestlers/{id}. The optional photo is a small compressed
-//picture stored as text (base64).
+//A wrestler on the roster. 
+//Each wrestler is a document in the user's Firestore collection "wrestlers". 
+//The document id is the wrestler's id.
 class Wrestler {
   final String id;
   final String name;
@@ -35,7 +35,7 @@ class Wrestler {
     this.photo,
   });
 
-  // The photo as bytes you can show with MemoryImage (null if no photo).
+  //Returns the photo as bytes, or null if there is no photo or it cannot be decoded.
   Uint8List? get photoBytes {
     final String? p = photo;
     if (p == null || p.isEmpty) return null;
@@ -59,7 +59,7 @@ class Wrestler {
   }
 }
 
-// Looks up a wrestler in a list by id (returns null if it is not there).
+//Looks up a wrestler in a list by id (returns null if it is not there).
 Wrestler? _findWrestler(List<Wrestler> list, String? id) {
   for (final Wrestler w in list) {
     if (w.id == id) return w;
@@ -67,8 +67,8 @@ Wrestler? _findWrestler(List<Wrestler> list, String? id) {
   return null;
 }
 
-// A finished match, stored at users/{uid}/matches/{id}. It keeps the
-// names so the history still reads correctly if a wrestler is deleted.
+//A finished match, stored at users/{uid}/matches/{id}.
+//It keeps the names so the history still reads correctly if a wrestler is deleted.
 class MatchResult {
   final String redName;
   final String greenName;
@@ -96,13 +96,12 @@ class MatchResult {
   }
 }
 
-// One forum post. Each post is a document in the top-level Firestore
-// collection "forum", so every logged-in user sees the same posts.
+//A post in the shared forum, stored at /forum/{id}.
 class ForumPost {
-  final String id; // the Firestore document id
+  final String id; 
   final String text;
-  final String author; // the part of the email before the @
-  final String uid; // who wrote it (used to allow deleting your own posts)
+  final String author; 
+  final String uid; 
   final DateTime createdAt;
 
   ForumPost({
@@ -125,7 +124,8 @@ class ForumPost {
   }
 }
 
-//Trivia question model. The API returns the correct answer and a list of wrong answers, which we combine and shuffle.
+//Trivia question model. 
+//The API returns the correct answer and a list of wrong answers, which we combine and shuffle.
 class TriviaQuestion {
   final String question;
   final String correctAnswer;
@@ -159,30 +159,29 @@ class TriviaQuestion {
   }
 }
 
-// The trivia screen shows one of four things depending on this status.
+//The trivia screen shows one of four things depending on this status.
 enum TriviaStatus { loading, error, empty, data }
 
-// Provider model. It handles login, gives screens their Firestore streams
-// (roster, match history, forum), runs the camera and the AI Ask the Coach feature, and holds the
-// scoreboard, clocks, and trivia questions. All screens read from this model.
+//The main model for the app.
+//It holds the logged-in user, the roster, the match history, the forum posts, and the match clock.
 class WrestlingModel extends ChangeNotifier {
   final FirebaseAuth _auth = FirebaseAuth.instance;
   final FirebaseFirestore _db = FirebaseFirestore.instance;
   StreamSubscription<User?>? _authSub;
 
-  // The model listens to login changes, so when someone logs in or out the
-  // forum stream switches on or off.
+  //Constructor: listens to Firebase auth changes and updates the model.
   WrestlingModel() {
     _authSub = _auth.authStateChanges().listen(_onAuthChanged);
   }
 
-  // ---------- Accounts ----------
+  //The logged-in user's uid and email. 
+  //Null if nobody is logged in.
   String? _uid;
   String? _email;
 
   String? get email => _email;
 
-  // Turns a Firebase error code into a message a person can read.
+  //Returns a readable error message for a FirebaseAuthException.
   String _authMessage(FirebaseAuthException e) {
     switch (e.code) {
       case 'invalid-email':
@@ -208,7 +207,8 @@ class WrestlingModel extends ChangeNotifier {
     }
   }
 
-  // Each of these returns null on success, or a readable error message.
+  //Signs up a new user with email and password.
+  //Returns null on success, or an error message on failure.
   Future<String?> signUp(String email, String password) async {
     try {
       await _auth.createUserWithEmailAndPassword(
@@ -223,6 +223,8 @@ class WrestlingModel extends ChangeNotifier {
     }
   }
 
+  //Signs in an existing user with email and password.
+  //Returns null on success, or an error message on failure.
   Future<String?> signIn(String email, String password) async {
     try {
       await _auth.signInWithEmailAndPassword(
@@ -261,7 +263,7 @@ class WrestlingModel extends ChangeNotifier {
     _redScore = 0;
     _greenScore = 0;
 
-    // The roster and history streams follow whoever is logged in.
+    //The roster and history streams follow whoever is logged in.
     _ensureUserStreams();
 
     if (user == null) {
@@ -278,16 +280,14 @@ class WrestlingModel extends ChangeNotifier {
     notifyListeners();
   }
 
-  // ---------- Cloud data: forum ----------
-  // Created once per login (not on every rebuild).
+  //The shared forum stream.
+  //It is empty if nobody is logged in.
   Stream<List<ForumPost>> _forumStream = Stream<List<ForumPost>>.empty();
   Stream<List<ForumPost>> get forumStream => _forumStream;
 
   String? get uid => _uid;
 
-  // Cloud writes finish when the server answers, which can take a while
-  // with a bad connection. The screen already updates from the local copy,
-  // so we do not wait here. Errors are printed to the console.
+  //Helper method to run a cloud write and log any errors without blocking the UI.
   void _fireAndForget(Future<dynamic> write) {
     write.then<void>(
       (_) {},
@@ -297,7 +297,7 @@ class WrestlingModel extends ChangeNotifier {
     );
   }
 
-  // Adds a post to the forum in the cloud.
+  //Adds a post to the forum in the cloud.
   void postMessage(String text) {
     final String? uid = _uid;
     if (uid == null) return;
@@ -312,23 +312,20 @@ class WrestlingModel extends ChangeNotifier {
     );
   }
 
-  // Deletes one of your own posts.
+  //Deletes one of your own posts.
   void deletePost(String id) {
     _fireAndForget(_db.collection('forum').doc(id).delete());
   }
 
-  // ---------- Cloud data: roster and match history ----------
-  // Created once per login so the StreamBuilders do not re-subscribe.
+  //The roster and history streams follow whoever is logged in.
   Stream<List<Wrestler>> _rosterStream = Stream<List<Wrestler>>.empty();
   Stream<List<MatchResult>> _historyStream = Stream<List<MatchResult>>.empty();
-  String? _streamsUid; // whose data the two streams above are showing
+  String? _streamsUid;
 
-  // Makes sure the roster and history streams belong to whoever is logged
-  // in right now. It asks Firebase directly instead of waiting for the
-  // login event, so the streams can never be left empty by mistake.
+  //If the logged-in user changed, re-create the roster and history streams.
   void _ensureUserStreams() {
     final String? uid = _auth.currentUser?.uid;
-    if (uid == _streamsUid) return; // already showing this user's data
+    if (uid == _streamsUid) return; 
     _streamsUid = uid;
 
     if (uid == null) {
@@ -341,9 +338,7 @@ class WrestlingModel extends ChangeNotifier {
         .collection('users')
         .doc(uid);
 
-    // Stream.multi gives every screen that listens its own fresh Firestore
-    // listener. A plain shared stream only sends data to the first listener,
-    // so a screen opened later would wait forever.
+    //The roster stream: listens to the user's "wrestlers" collection, ordered by weight.
     _rosterStream = Stream<List<Wrestler>>.multi((controller) {
       final StreamSubscription<List<Wrestler>> sub = userDoc
           .collection('wrestlers')
@@ -358,6 +353,7 @@ class WrestlingModel extends ChangeNotifier {
       controller.onCancel = sub.cancel;
     });
 
+    //The history stream: listens to the user's "matches" collection, ordered by createdAt descending.
     _historyStream = Stream<List<MatchResult>>.multi((controller) {
       final StreamSubscription<List<MatchResult>> sub = userDoc
           .collection('matches')
@@ -395,11 +391,11 @@ class WrestlingModel extends ChangeNotifier {
     return _db.collection('users').doc(uid).collection('matches');
   }
 
-  // The id of the wrestler shown on the detail screen.
+  //The id of the wrestler shown on the detail screen.
   String? _selectedWrestlerId;
   String? get selectedWrestlerId => _selectedWrestlerId;
 
-  // Adds a new wrestler to this user's roster in the cloud.
+  //Adds a new wrestler to this user's roster in the cloud.
   void addWrestler(String name, int weight) {
     final CollectionReference<Map<String, dynamic>>? ref = _wrestlersRef;
     if (ref == null) return;
@@ -414,7 +410,7 @@ class WrestlingModel extends ChangeNotifier {
     );
   }
 
-  // Removes a wrestler from the roster in the cloud.
+  //Removes a wrestler from the roster in the cloud.
   void deleteWrestler(String id) {
     final CollectionReference<Map<String, dynamic>>? ref = _wrestlersRef;
     if (ref == null) return;
@@ -424,15 +420,13 @@ class WrestlingModel extends ChangeNotifier {
     notifyListeners();
   }
 
-  // Selects a wrestler for the detail screen.
+  //Selects a wrestler for the detail screen.
   void selectWrestler(String id) {
     _selectedWrestlerId = id;
     notifyListeners();
   }
 
-  // ---------- Device feature: camera ----------
-  // Opens the camera, shrinks the picture, and saves it on the wrestler's
-  // document. Returns an error message, or null if it worked or was cancelled.
+  //Takes a photo with the camera and saves it to the wrestler's document in the cloud.
   Future<String?> takePhoto(String wrestlerId) async {
     final CollectionReference<Map<String, dynamic>>? ref = _wrestlersRef;
     if (ref == null) return 'You are not logged in.';
@@ -454,16 +448,11 @@ class WrestlingModel extends ChangeNotifier {
     }
   }
 
-  // ---------- AI model name ----------
-  // There is no API key in the app. Firebase AI Logic holds it on Google's
-  // side and only lets our Firebase project call it.
-  // If the console says the model is not found, change this name.
+  //The AI coach model name.
+  //This is the Gemini 3.5 Flash Lite model.
   static const String coachModelName = 'gemini-3.5-flash-lite';
 
-  // ---------- AI feature: wrestling questions (Gemini + Google Search) ----------
-  // The "Ask the Coach" page sends a typed question to Gemini. Google Search
-  // is turned on as a tool so it can look up current rankings and records
-  // instead of guessing from old training data. Still no API key in the app.
+  //Whether to allow the AI coach to use Google Search for current information.
   static const bool useSearch = false;
   bool _askLoading = false;
   String _askQuestion = '';
@@ -484,6 +473,9 @@ class WrestlingModel extends ChangeNotifier {
     _askError = null;
     notifyListeners();
 
+    //The AI coach prompt is designed to be helpful, accurate, and concise.
+    //It instructs the model to answer wrestling questions only, to cite sources if using search, and to avoid guessing.
+    //The response is limited to 120 words and plain text.
     try {
       final String lookupRule = useSearch
           ? 'Use Google Search for anything current, like rankings, records, '
@@ -529,11 +521,11 @@ class WrestlingModel extends ChangeNotifier {
     notifyListeners();
   }
 
-  // The match has 3 periods: 3 minutes, then 2 minutes, then 2 minutes.
+  //The match has 3 periods: 3 minutes, then 2 minutes, then 2 minutes.
   static const List<int> periodLengths = [180, 120, 120];
 
-  // The wrestlers on each side of the match (by id), their scores, the
-  // current period, and the time left in it.
+  //The wrestlers on each side of the match (by id), their scores, the
+  //current period, and the time left in it.
   String? _redId;
   String? _greenId;
   int _redScore = 0;
@@ -563,21 +555,19 @@ class WrestlingModel extends ChangeNotifier {
     notifyListeners();
   }
 
-  // Adds points to the red side of the match.
+  //Adds points to the red side of the match.
   void addRedPoints(int points) {
     _redScore += points;
     notifyListeners();
   }
 
-  // Adds points to the green side of the match.
+  //Adds points to the green side of the match.
   void addGreenPoints(int points) {
     _greenScore += points;
     notifyListeners();
   }
 
-  // Toggles the match clock between running and paused.
-  // When the time in a period reaches 0 the clock stops; the user taps
-  // "Next Period" to start the next one.
+  //Toggles the match clock between running and paused.
   void toggleClock() {
     if (_running) {
       _timer?.cancel();
@@ -599,7 +589,7 @@ class WrestlingModel extends ChangeNotifier {
     notifyListeners();
   }
 
-  // Moves to the next period: stops the clock and loads that period's time.
+  //Moves to the next period: stops the clock and loads that period's time.
   void nextPeriod() {
     if (isLastPeriod) return;
     _timer?.cancel();
@@ -609,7 +599,7 @@ class WrestlingModel extends ChangeNotifier {
     notifyListeners();
   }
 
-  // Resets the match: back to period 1, scores cleared, clock stopped.
+  //Resets the match: back to period 1, scores cleared, clock stopped.
   void resetMatch() {
     _timer?.cancel();
     _running = false;
@@ -620,9 +610,7 @@ class WrestlingModel extends ChangeNotifier {
     notifyListeners();
   }
 
-  // Finishes the match and saves it to the cloud: one new match document,
-  // +1 win for the winner, +1 loss for the loser, sent together as a batch.
-  // Returns an error message if the match cannot be finished.
+  //Finishes the match and saves the result to the cloud.
   String? finishMatch(List<Wrestler> roster) {
     final Wrestler? red = _findWrestler(roster, _redId);
     final Wrestler? green = _findWrestler(roster, _greenId);
@@ -667,7 +655,7 @@ class WrestlingModel extends ChangeNotifier {
   //Trivia API data. The model holds the questions, the chosen answers, and the current status (loading, error, empty, or data).
   TriviaStatus _triviaStatus = TriviaStatus.loading;
   List<TriviaQuestion> _trivia = [];
-  final Map<int, String> _chosen = {}; // question index -> answer picked
+  final Map<int, String> _chosen = {};
 
   TriviaStatus get triviaStatus => _triviaStatus;
   UnmodifiableListView<TriviaQuestion> get trivia =>
@@ -688,7 +676,7 @@ class WrestlingModel extends ChangeNotifier {
     notifyListeners();
   }
 
-  // Called when the trivia screen opens: shows the spinner first.
+  //Called when the trivia screen opens: shows the spinner first.
   Future<void> loadTrivia() async {
     _trivia = [];
     _chosen.clear();
@@ -702,8 +690,8 @@ class WrestlingModel extends ChangeNotifier {
     }
   }
 
-  // Called by pull-to-refresh. Returns false if it failed. If we already
-  // have questions we keep showing them instead of an error screen.
+  //Called by pull-to-refresh. Returns false if it failed.
+  //If we already have questions we keep showing them instead of an error screen.
   Future<bool> refreshTrivia() async {
     final bool ok = await _fetchTrivia();
     if (!ok && _trivia.isEmpty) {
@@ -713,10 +701,11 @@ class WrestlingModel extends ChangeNotifier {
     return ok;
   }
 
-  // Does the actual request. Returns true on success, false on failure.
+  //Does the actual request.
+  //Returns true on success, false on failure.
   Future<bool> _fetchTrivia() async {
     try {
-      // Fetch trivia questions from the Open Trivia Database API.
+      //Fetch trivia questions from the Open Trivia Database API.
       final http.Response response = await http
           .get(
             Uri.parse(
@@ -730,12 +719,11 @@ class WrestlingModel extends ChangeNotifier {
       final Map<String, dynamic> body =
           jsonDecode(response.body) as Map<String, dynamic>;
 
-      // 0 = success, 1 = no results. Anything else (like 5, too many
-      // requests) counts as a failure.
+      //The API returns a response_code: 0 = success, 1 = no results, 2 = invalid parameter, 3 = token not found, 4 = token empty.
       final int code = body['response_code'] as int;
       if (code != 0 && code != 1) return false;
 
-      // Parse the list of trivia questions from the API response.
+      //Parse the list of trivia questions from the API response.
       final List<dynamic> results = body['results'] as List<dynamic>;
       _trivia = results
           .map((item) => TriviaQuestion.fromJson(item as Map<String, dynamic>))
@@ -745,12 +733,11 @@ class WrestlingModel extends ChangeNotifier {
       notifyListeners();
       return true;
     } catch (_) {
-      // Handle any exceptions that occur during the API request or parsing.
       return false;
     }
   }
 
-  // Stance in motion: drill timer (up to 10 minutes)
+  //Stance in motion: drill timer (up to 10 minutes)
   static const int stanceMinSeconds = 15;
   static const int stanceMaxSeconds = 600; // 10:00
 
@@ -763,7 +750,7 @@ class WrestlingModel extends ChangeNotifier {
   int get stanceSecondsLeft => _stanceSecondsLeft;
   bool get stanceRunning => _stanceRunning;
 
-  // Sets the duration of the stance drill. Only allowed while the timer is stopped.
+  //Sets the duration of the stance drill. Only allowed while the timer is stopped.
   void setStanceDuration(int seconds) {
     if (_stanceRunning) return;
     _stanceDuration = seconds.clamp(stanceMinSeconds, stanceMaxSeconds).toInt();
@@ -771,7 +758,7 @@ class WrestlingModel extends ChangeNotifier {
     notifyListeners();
   }
 
-  // Toggles the stance drill between running and paused.
+  //Toggles the stance drill between running and paused.
   void toggleStance() {
     if (_stanceRunning) {
       _stanceTimer?.cancel();
@@ -795,7 +782,7 @@ class WrestlingModel extends ChangeNotifier {
     notifyListeners();
   }
 
-  // Resets the stance drill, stopping the timer and clearing the remaining time.
+  //Resets the stance drill, stopping the timer and clearing the remaining time.
   void resetStance() {
     _stanceTimer?.cancel();
     _stanceRunning = false;
@@ -803,7 +790,7 @@ class WrestlingModel extends ChangeNotifier {
     notifyListeners();
   }
 
-  // Cleans up the timers and the login listener when the model is disposed.
+  //Cleans up the timers and the login listener when the model is disposed.
   @override
   void dispose() {
     _authSub?.cancel();
@@ -813,8 +800,8 @@ class WrestlingModel extends ChangeNotifier {
   }
 }
 
-// This is the entry point of the application.
-// It starts Firebase, then creates the WrestlingModel and runs the app.
+//This is the entry point of the application.
+//It starts Firebase, then creates the WrestlingModel and runs the app.
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
@@ -827,8 +814,8 @@ Future<void> main() async {
   );
 }
 
-// The main application widget.
-// It sets up the MaterialApp with the theme and the auth gate.
+//The main application widget.
+//It sets up the MaterialApp with the theme and the auth gate.
 class WrestlingApp extends StatelessWidget {
   const WrestlingApp({super.key});
 
@@ -846,8 +833,7 @@ class WrestlingApp extends StatelessWidget {
   }
 }
 
-// The auth gate. It listens to Firebase and shows the app when someone is
-// logged in, or the login screen when nobody is.
+//The auth gate. It listens to Firebase and shows the app when someone is logged in, or the login screen when nobody is.
 class AuthGate extends StatelessWidget {
   const AuthGate({super.key});
 
@@ -870,9 +856,8 @@ class AuthGate extends StatelessWidget {
   }
 }
 
-// The login / sign-up page.
-// This is a StatefulWidget only for the form itself (text boxes, the
-// loading spinner, and the error message). Logging in goes through the model.
+//The login page.
+//It allows the user to log in or sign up with email and password.
 class LoginPage extends StatefulWidget {
   const LoginPage({super.key});
 
@@ -913,8 +898,7 @@ class _LoginPageState extends State<LoginPage> {
         ? await model.signIn(email, password)
         : await model.signUp(email, password);
 
-    // When it works, the auth gate swaps this page for the app, so only
-    // update the screen if we are still here (meaning it failed).
+    //If the widget was disposed while waiting for the async call, don't call setState.
     if (!mounted) return;
     setState(() {
       loading = false;
@@ -1006,9 +990,7 @@ class _LoginPageState extends State<LoginPage> {
   }
 }
 
-// The home page of the application.
-// It displays the welcome message and four big navigation buttons:
-// the two on the left are green and the two on the right are red.
+//The home page of the app.
 class HomePage extends StatelessWidget {
   const HomePage({super.key});
 
@@ -1048,7 +1030,7 @@ class HomePage extends StatelessWidget {
           Expanded(
             child: Padding(
               padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
-              // The counts in the buttons come from the cloud, so they update live.
+              //The StreamBuilders listen to the roster and history streams and show the counts of wrestlers and matches.
               child: StreamBuilder<List<Wrestler>>(
                 stream: model.rosterStream,
                 builder: (context, rosterSnap) {
@@ -1130,7 +1112,7 @@ class HomePage extends StatelessWidget {
   }
 }
 
-// A big rectangle button for the home page.
+//A big rectangle button for the home page.
 Widget _bigTile(
   IconData icon,
   String title,
@@ -1146,8 +1128,7 @@ Widget _bigTile(
       onTap: onTap,
       child: Padding(
         padding: const EdgeInsets.all(12),
-        // FittedBox shrinks the content a little on small screens
-        // instead of overflowing.
+        //FittedBox shrinks the content a little on small screens instead of overflowing.
         child: Center(
           child: FittedBox(
             fit: BoxFit.scaleDown,
@@ -1178,7 +1159,7 @@ Widget _bigTile(
   );
 }
 
-// This widget represents a bottom navigation icon in the home page.
+//This widget represents a bottom navigation icon in the home page.
 Widget _bottomIcon(
   IconData icon,
   String label,
@@ -1200,14 +1181,12 @@ Widget _bottomIcon(
   );
 }
 
-// Opens a page. Used by the ribbon buttons below.
+//Opens a page. Used by the ribbon buttons below.
 void _open(BuildContext context, Widget page) {
   Navigator.push(context, MaterialPageRoute(builder: (context) => page));
 }
 
-// Logs out. First close every page back to the first one, otherwise a page
-// like Account would stay on screen on top of the login screen. Then sign
-// out, and the auth gate shows the login page.
+//Logs out the user and returns to the login page.
 Future<void> _logout(BuildContext context) async {
   final NavigatorState navigator = Navigator.of(context);
   final WrestlingModel model = context.read<WrestlingModel>();
@@ -1222,13 +1201,13 @@ Widget _buildBottomBar(BuildContext context) {
     child: Row(
       mainAxisAlignment: MainAxisAlignment.spaceAround,
       children: [
-        // The green Trivia button opens the Trivia (API) screen.
+        //The green Trivia button opens the Trivia (API) screen.
         _bottomIcon(
           Icons.quiz,
           'Trivia',
           Colors.green,
           onTap: () {
-            // Tell the model to start loading, then open the screen.
+            //Tell the model to start loading, then open the screen.
             context.read<WrestlingModel>().loadTrivia();
             Navigator.push(
               context,
@@ -1260,8 +1239,8 @@ Widget _buildBottomBar(BuildContext context) {
   );
 }
 
-// The scoreboard page of the application.
-// It allows users to select wrestlers, run the 3-period clock, update scores, and finish matches.
+//The scoreboard page of the application.
+//It allows users to select wrestlers, run the 3-period clock, update scores, and finish matches.
 class ScoreboardPage extends StatelessWidget {
   const ScoreboardPage({super.key});
 
@@ -1287,7 +1266,7 @@ class ScoreboardPage extends StatelessWidget {
     String? selectedId,
     ValueChanged<String?> onChanged,
   ) {
-    // Only use the saved pick if that wrestler is still in the roster.
+    //Only use the saved pick if that wrestler is still in the roster.
     final bool exists = roster.any((w) => w.id == selectedId);
 
     return DropdownButton<String>(
@@ -1305,7 +1284,7 @@ class ScoreboardPage extends StatelessWidget {
       onChanged: onChanged,
     );
   }
-
+  //The score panel for one side of the match (red or green).
   Widget _scorePanel(
     String label,
     Color color,
@@ -1342,13 +1321,13 @@ class ScoreboardPage extends StatelessWidget {
     );
   }
 
-  // Builds the main layout of the scoreboard page.
-  // It includes the wrestler pickers, the period and clock, and the score panels.
+  //Builds the main layout of the scoreboard page.
+  //It includes the wrestler pickers, the period and clock, and the score panels.
   @override
   Widget build(BuildContext context) {
     final WrestlingModel model = context.watch<WrestlingModel>();
 
-    // Tells the user which period they are in (or that the match is over).
+    //Tells the user which period they are in (or that the match is over).
     final bool matchOver = model.isLastPeriod && model.secondsLeft == 0;
     final String periodText = matchOver
         ? 'Time! Match over'
@@ -1419,7 +1398,7 @@ class ScoreboardPage extends StatelessWidget {
                       child: Text(model.running ? 'Pause' : 'Start'),
                     ),
                     OutlinedButton(
-                      // Disabled during the last period (there is no next one).
+                      //Disabled during the last period (there is no next one).
                       onPressed: model.isLastPeriod
                           ? null
                           : () => context.read<WrestlingModel>().nextPeriod(),
@@ -1478,7 +1457,8 @@ class ScoreboardPage extends StatelessWidget {
   }
 }
 
-// The roster page. It shows this user's cloud roster (live).
+//The roster page.
+//It shows this user's cloud roster (live).
 class RosterPage extends StatelessWidget {
   const RosterPage({super.key});
 
@@ -1552,8 +1532,8 @@ class RosterPage extends StatelessWidget {
   }
 }
 
-// The add wrestler page of the application.
-// It allows users to input a new wrestler's name and weight class, then save it to the cloud.
+//The add wrestler page of the application.
+//It allows users to input a new wrestler's name and weight class, then save it to the cloud.
 class AddWrestlerPage extends StatefulWidget {
   const AddWrestlerPage({super.key});
 
@@ -1561,8 +1541,8 @@ class AddWrestlerPage extends StatefulWidget {
   State<AddWrestlerPage> createState() => _AddWrestlerPageState();
 }
 
-// The state of the add wrestler page.
-// It manages the text field for the wrestler's name and the dropdown for selecting the weight class.
+//The state of the add wrestler page.
+//It manages the text field for the wrestler's name and the dropdown for selecting the weight class.
 class _AddWrestlerPageState extends State<AddWrestlerPage> {
   final TextEditingController nameController = TextEditingController();
   final List<int> weightClasses = [
@@ -1618,7 +1598,7 @@ class _AddWrestlerPageState extends State<AddWrestlerPage> {
               value: selectedWeight,
               isExpanded: true,
               items: weightClasses
-                  // Map each weight class to a dropdown menu item.
+                  //Map each weight class to a dropdown menu item.
                   .map(
                     (w) =>
                         DropdownMenuItem<int>(value: w, child: Text('$w lbs')),
@@ -1642,7 +1622,7 @@ class _AddWrestlerPageState extends State<AddWrestlerPage> {
   }
 }
 
-// The wrestler detail page: photo (camera), record, and delete.
+//The wrestler detail page: photo (camera), record, and delete.
 class WrestlerDetailPage extends StatelessWidget {
   const WrestlerDetailPage({super.key});
 
@@ -1781,7 +1761,8 @@ class WrestlerDetailPage extends StatelessWidget {
   }
 }
 
-// The stats page. Team records and match history come from the cloud (live).
+//The stats page.
+//Team records and match history come from the cloud (live).
 class StatsPage extends StatelessWidget {
   const StatsPage({super.key});
 
@@ -1897,9 +1878,8 @@ class StatsPage extends StatelessWidget {
   }
 }
 
-// The "Ask the Coach" page. Type a wrestling question and the AI answers it.
-// The answer lives in the model, so this page only needs a StatefulWidget
-// for the text box.
+//The Ask the Coach page of the application.
+//It allows users to ask wrestling questions and get answers from an AI coach.
 class AskCoachPage extends StatefulWidget {
   const AskCoachPage({super.key});
 
@@ -2016,13 +1996,13 @@ class _AskCoachPageState extends State<AskCoachPage> {
   }
 }
 
-// The trivia page of the application.
-// It allows users to answer trivia questions and provides feedback on their answers.
+//The trivia page of the application.
+//It allows users to answer trivia questions and provides feedback on their answers.
 class TriviaPage extends StatelessWidget {
   const TriviaPage({super.key});
 
-  // Pull-to-refresh handler for the trivia page.
-  // Refreshes the trivia questions from the model.
+  //Pull-to-refresh handler for the trivia page.
+  //Refreshes the trivia questions from the model.
   Future<void> _refresh(BuildContext context) async {
     final WrestlingModel model = context.read<WrestlingModel>();
     final ScaffoldMessengerState messenger = ScaffoldMessenger.of(context);
@@ -2048,8 +2028,8 @@ class TriviaPage extends StatelessWidget {
   ) {
     final String? chosen = model.chosenAnswer(index);
 
-    // Answer button for a trivia question.
-    // It changes color based on whether the answer is correct or if it was the chosen answer.
+    //Answer button for a trivia question.
+    //It changes color based on whether the answer is correct or if it was the chosen answer.
     Color? color;
     if (chosen != null) {
       if (answer == q.correctAnswer) {
@@ -2106,11 +2086,11 @@ class TriviaPage extends StatelessWidget {
 
   Widget _buildBody(BuildContext context, WrestlingModel model) {
     switch (model.triviaStatus) {
-      // 1. Loading state for the trivia page.
+      //1. Loading state for the trivia page.
       case TriviaStatus.loading:
         return const Center(child: CircularProgressIndicator());
 
-      // 2. Error state for the trivia page.
+      //2. Error state for the trivia page.
       case TriviaStatus.error:
         return Center(
           child: Padding(
@@ -2134,7 +2114,7 @@ class TriviaPage extends StatelessWidget {
           ),
         );
 
-      // 3. Empty state for the trivia page (still pull-to-refresh, so the list must be scrollable).
+      //3. Empty state for the trivia page (still pull-to-refresh, so the list must be scrollable).
       case TriviaStatus.empty:
         return RefreshIndicator(
           onRefresh: () => _refresh(context),
@@ -2149,7 +2129,7 @@ class TriviaPage extends StatelessWidget {
           ),
         );
 
-      // 4. Data state for the trivia page.
+      //4. Data state for the trivia page.
       case TriviaStatus.data:
         return RefreshIndicator(
           onRefresh: () => _refresh(context),
@@ -2187,8 +2167,7 @@ class TriviaPage extends StatelessWidget {
   }
 }
 
-// The stance in motion page of the application.
-// It allows users to set a duration for a stance drill and provides a countdown timer.
+//The stance in motion page of the application.
 class StanceInMotionPage extends StatelessWidget {
   const StanceInMotionPage({super.key});
 
@@ -2223,13 +2202,13 @@ class StanceInMotionPage extends StatelessWidget {
               alignment: Alignment.centerLeft,
               child: Text('Set the time'),
             ),
-            // Slider to set the duration of the stance drill.
+            //Slider to set the duration of the stance drill.
             Slider(
               value: model.stanceDuration.toDouble(),
               min: WrestlingModel.stanceMinSeconds.toDouble(),
               max: WrestlingModel.stanceMaxSeconds.toDouble(),
-              divisions: 39, // steps of 15 seconds: (600 - 15) / 15
-              // The slider is disabled while the stance drill is running.
+              divisions: 39, //10:00 - 0:15 = 585 seconds, divided by 15 seconds = 39 divisions
+              //The slider is disabled while the stance drill is running.
               label: _formatTime(model.stanceDuration),
               onChanged: model.stanceRunning
                   ? null
@@ -2268,7 +2247,7 @@ class StanceInMotionPage extends StatelessWidget {
   }
 }
 
-// Formats a post time like "11/12 8:09 PM".
+//Formats a post time like "11/12 8:09 PM".
 String _forumTime(DateTime t) {
   final int hour12 = t.hour % 12 == 0 ? 12 : t.hour % 12;
   final String minute = t.minute.toString().padLeft(2, '0');
@@ -2276,8 +2255,8 @@ String _forumTime(DateTime t) {
   return '${t.month}/${t.day} $hour12:$minute $ampm';
 }
 
-/// The forum page of the application.
-/// Posts are stored in Firestore (collection "forum") and shared by all users.
+//The forum page of the application.
+//Posts are stored in Firestore (collection "forum") and shared by all users.
 class ForumPage extends StatefulWidget {
   const ForumPage({super.key});
 
@@ -2402,8 +2381,8 @@ class _ForumPageState extends State<ForumPage> {
   }
 }
 
-/// The account settings page of the application.
-/// It shows who is logged in and has the Log out button.
+//The account settings page of the application.
+//It shows who is logged in and has the Log out button.
 class AccountPage extends StatelessWidget {
   const AccountPage({super.key});
 
